@@ -1,0 +1,799 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import dayjs from "dayjs";
+import utc from "dayjs/plugin/utc";
+import timezone from "dayjs/plugin/timezone";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Toaster } from "@/components/ui/toaster";
+import { useToast } from "@/components/ui/use-toast";
+import { Info, Filter, Settings, RefreshCw, Search, Link as LinkIcon, ExternalLink, Calendar, Clock, DollarSign, Euro, Zap, Flame, Share2, Printer, Download, ChevronDown, Eye, EyeOff, Bell } from "lucide-react";
+import { LineChart, Line, ResponsiveContainer } from "recharts";
+
+// Dayjs setup
+dayjs.extend(utc);
+dayjs.extend(timezone);
+
+/**
+ * Watch Drop Radar Full App
+ * A single file React app that renders a live dashboard of watch releases, restocks, and rumors.
+ *
+ * Features
+ *  - Brand and model cards with images and heat score
+ *  - Status tags and release type
+ *  - Drop date with timezone, price in USD and EUR, quantity or production notes
+ *  - Direct links to buy and to sources
+ *  - Press and social links
+ *  - Why it moved with context
+ *  - Heat meter with sparkline
+ *  - Search, sort, and rich filters
+ *  - Auto refresh with adjustable interval
+ *  - Daily summary tab with CSV export and print
+ *  - Settings panel with feed URL, timezone, and preferences
+ *  - Local storage persistence
+ *
+ * Data feed
+ *  Provide a JSON at the Settings panel. Schema below. The app also ships with sample data for instant preview.
+ *
+ *  type LinkRef = { label: string; url: string }
+ *  type HeatInputs = { socialMentions?: number; editorialMentions?: number; sellThroughSpeed?: number; scarcity?: number }
+ *  type Item = {
+ *    id: string
+ *    brand: string
+ *    model: string
+ *    collabPartners?: string[]
+ *    releaseType: "drop" | "preorder" | "restock" | "rumor"
+ *    status: "available" | "preorder" | "soldout" | "restock" | "rumor"
+ *    dropDateTime?: string    // ISO string
+ *    timezone?: string        // IANA TZ like Europe/Amsterdam
+ *    priceUSD?: number
+ *    priceEUR?: number
+ *    regions?: string[]
+ *    quantity?: string        // e.g. "LE 300" or production notes
+ *    whereToBuy?: LinkRef[]
+ *    primarySources?: LinkRef[]
+ *    pressLinks?: LinkRef[]
+ *    socialLinks?: LinkRef[]
+ *    whyItMoved?: string
+ *    heatInputs?: HeatInputs
+ *    heatScore?: number       // optional. If missing, the app computes it
+ *    images?: string[]
+ *    createdAt?: string       // ISO
+ *    updatedAt?: string       // ISO
+ *  }
+ */
+
+// --------------- Helpers ---------------
+const BRAND_LIST = [
+  "Timex","Seiko","Swatch","Omega","Rowing Blazers","Baltic","Brew","Furlan Marri","Kurono Tokyo","Unimatic","Bamford","TAG Heuer","Citizen","Bulova","G-Shock","Casio","Rolex","Patek Philippe","Audemars Piguet","Cartier","IWC","Tudor","Panerai","Breitling","Grand Seiko","Hublot","Zenith","Longines","Oris","Hamilton","Tissot","Nodus","Lorier","Studio Underd0g","Serica","AnOrdain","Formex"
+];
+
+function clamp(n: number, min: number, max: number) { return Math.max(min, Math.min(max, n)); }
+
+function computeHeatScore(inputs?: { socialMentions?: number; editorialMentions?: number; sellThroughSpeed?: number; scarcity?: number }, fallbackStatus?: string, releaseType?: string) {
+  const s = inputs?.socialMentions ?? 0; // 0 to 100
+  const e = inputs?.editorialMentions ?? 0; // 0 to 100
+  const v = inputs?.sellThroughSpeed ?? 0; // 0 to 100
+  const c = inputs?.scarcity ?? 0; // 0 to 100
+  let base = 0.35 * s + 0.25 * e + 0.3 * v + 0.1 * c;
+  if (!inputs && fallbackStatus) {
+    if (fallbackStatus === "soldout") base = 72;
+    if (fallbackStatus === "restock") base = 58;
+    if (fallbackStatus === "preorder") base = 50;
+  }
+  if (releaseType === "rumor") base = Math.min(base, 65);
+  return clamp(Math.round(base), 0, 100);
+}
+
+function statusColor(status: string) {
+  switch (status) {
+    case "available": return "bg-emerald-600";
+    case "preorder": return "bg-blue-600";
+    case "soldout": return "bg-rose-600";
+    case "restock": return "bg-amber-600";
+    case "rumor": return "bg-purple-600";
+    default: return "bg-slate-600";
+  }
+}
+
+function heatBadgeColor(score: number) {
+  if (score >= 80) return "bg-red-600";
+  if (score >= 65) return "bg-orange-600";
+  if (score >= 50) return "bg-amber-500";
+  if (score >= 30) return "bg-yellow-500 text-slate-900";
+  return "bg-slate-300 text-slate-900";
+}
+
+function prettifyPrice(n?: number, currency: "USD" | "EUR" = "USD") {
+  if (n == null) return "";
+  try { return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(n); } catch { return `${currency} ${n}`; }
+}
+
+function normalizeTZ(tz?: string) {
+  return tz && tz.trim() ? tz : dayjs.tz.guess();
+}
+
+function fmtDate(iso?: string, tz?: string) {
+  if (!iso) return "";
+  const z = normalizeTZ(tz);
+  return dayjs(iso).tz(z).format("YYYY MMM DD HH:mm z");
+}
+
+function downloadFile(filename: string, content: string, type = "text/csv;charset=utf-8;") {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 500);
+}
+
+// --------------- Sample Data ---------------
+const SAMPLE: Item[] = [
+  {
+    id: "omega-aqua-terra-tt",
+    brand: "Omega",
+    model: "Seamaster Aqua Terra Turquoise",
+    releaseType: "drop",
+    status: "available",
+    dropDateTime: dayjs().subtract(1, "day").toISOString(),
+    timezone: "Europe/Amsterdam",
+    priceUSD: 6600,
+    priceEUR: 6200,
+    regions: ["EU","US"],
+    quantity: "Regular production",
+    whereToBuy: [ { label: "Omega", url: "https://www.omegawatches.com" } ],
+    primarySources: [ { label: "Omega Newsroom", url: "https://www.omegawatches.com/press" } ],
+    pressLinks: [ { label: "GQ", url: "https://www.gq.com/" } ],
+    socialLinks: [ { label: "Instagram", url: "https://www.instagram.com/omega" } ],
+    whyItMoved: "Fresh colorway pushes Aqua Terra into lifestyle territory while retaining METAS credentials.",
+    heatInputs: { socialMentions: 62, editorialMentions: 55, sellThroughSpeed: 44, scarcity: 20 },
+    images: ["https://images.unsplash.com/photo-1524805444758-089113d48a6d?q=80&w=1887&auto=format&fit=crop"]
+  },
+  {
+    id: "noah-timex-moonphase-steel",
+    brand: "Timex",
+    model: "Noah Moonphase Steel",
+    releaseType: "drop",
+    status: "available",
+    dropDateTime: dayjs().subtract(2, "day").toISOString(),
+    timezone: "America/New_York",
+    priceUSD: 198,
+    priceEUR: 198,
+    regions: ["US","EU"],
+    quantity: "Limited production, not numbered",
+    whereToBuy: [ { label: "Noah", url: "https://noahny.com" } ],
+    primarySources: [ { label: "Timex", url: "https://www.timex.com" } ],
+    pressLinks: [ { label: "Fratello", url: "https://www.fratellowatches.com" } ],
+    socialLinks: [ { label: "Noah IG", url: "https://www.instagram.com/noah" } ],
+    whyItMoved: "Cult collab returns in steel with fashion audience momentum and friendly price.",
+    heatInputs: { socialMentions: 48, editorialMentions: 35, sellThroughSpeed: 38, scarcity: 30 },
+    images: ["https://images.unsplash.com/photo-1516826957135-700dedea698c?q=80&w=1887&auto=format&fit=crop"]
+  },
+  {
+    id: "anoma-a1-optical",
+    brand: "Anoma",
+    model: "A1 Optical",
+    releaseType: "drop",
+    status: "soldout",
+    dropDateTime: dayjs().subtract(8, "day").toISOString(),
+    timezone: "Europe/London",
+    priceUSD: 2923,
+    priceEUR: 2590,
+    regions: ["EU","UK","US"],
+    quantity: "LE 300",
+    whereToBuy: [ { label: "Anoma", url: "https://anoma-watches.com" } ],
+    primarySources: [ { label: "Anoma", url: "https://anoma-watches.com" } ],
+    pressLinks: [ { label: "GQ", url: "https://www.gq.com" } ],
+    socialLinks: [ { label: "Anoma IG", url: "https://www.instagram.com" } ],
+    whyItMoved: "Optical art dial and triangular case create an art collectible vibe.",
+    heatInputs: { socialMentions: 78, editorialMentions: 60, sellThroughSpeed: 80, scarcity: 85 },
+    images: ["https://images.unsplash.com/photo-1544117519-31a4b719223d?q=80&w=1974&auto=format&fit=crop"]
+  }
+];
+
+// --------------- Types ---------------
+type LinkRef = { label: string; url: string };
+type HeatInputs = { socialMentions?: number; editorialMentions?: number; sellThroughSpeed?: number; scarcity?: number };
+type Item = {
+  id: string;
+  brand: string;
+  model: string;
+  collabPartners?: string[];
+  releaseType: "drop" | "preorder" | "restock" | "rumor";
+  status: "available" | "preorder" | "soldout" | "restock" | "rumor";
+  dropDateTime?: string;
+  timezone?: string;
+  priceUSD?: number;
+  priceEUR?: number;
+  regions?: string[];
+  quantity?: string;
+  whereToBuy?: LinkRef[];
+  primarySources?: LinkRef[];
+  pressLinks?: LinkRef[];
+  socialLinks?: LinkRef[];
+  whyItMoved?: string;
+  heatInputs?: HeatInputs;
+  heatScore?: number;
+  images?: string[];
+  createdAt?: string;
+  updatedAt?: string;
+};
+
+// --------------- Storage Keys ---------------
+const LS_SETTINGS = "wdr.settings.v1";
+const LS_FEED = "wdr.feed.v1";
+
+// --------------- Main Component ---------------
+export default function WatchDropRadarApp() {
+  const { toast } = useToast();
+
+  const [feedUrl, setFeedUrl] = useState<string>("");
+  const [items, setItems] = useState<Item[]>([]);
+  const [query, setQuery] = useState<string>("");
+  const [brandFilter, setBrandFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [typeFilter, setTypeFilter] = useState<string>("all");
+  const [heatRange, setHeatRange] = useState<number[]>([0, 100]);
+  const [priceMax, setPriceMax] = useState<number>(50000);
+  const [showImages, setShowImages] = useState<boolean>(true);
+  const [tz, setTz] = useState<string>(dayjs.tz.guess());
+  const [autoRefreshMin, setAutoRefreshMin] = useState<number>(15);
+  const [sortKey, setSortKey] = useState<string>("newest");
+  const [openSettings, setOpenSettings] = useState<boolean>(false);
+  const [openFilters, setOpenFilters] = useState<boolean>(false);
+  const [showOnlyTriggered, setShowOnlyTriggered] = useState<boolean>(false);
+
+  const intervalRef = useRef<number | null>(null);
+
+  // Load settings
+  useEffect(() => {
+    try {
+      const s = localStorage.getItem(LS_SETTINGS);
+      if (s) {
+        const parsed = JSON.parse(s);
+        setFeedUrl(parsed.feedUrl ?? "");
+        setShowImages(parsed.showImages ?? true);
+        setTz(parsed.tz ?? dayjs.tz.guess());
+        setAutoRefreshMin(parsed.autoRefreshMin ?? 15);
+        setPriceMax(parsed.priceMax ?? 50000);
+      }
+      const cached = localStorage.getItem(LS_FEED);
+      if (cached) {
+        const arr = JSON.parse(cached) as Item[];
+        setItems(arr);
+      } else {
+        setItems(SAMPLE);
+      }
+    } catch {}
+  }, []);
+
+  // Persist settings
+  useEffect(() => {
+    localStorage.setItem(LS_SETTINGS, JSON.stringify({ feedUrl, showImages, tz, autoRefreshMin, priceMax }));
+  }, [feedUrl, showImages, tz, autoRefreshMin, priceMax]);
+
+  // Auto refresh
+  useEffect(() => {
+    const minutes = Math.max(1, Math.min(120, autoRefreshMin));
+    if (intervalRef.current) window.clearInterval(intervalRef.current);
+    intervalRef.current = window.setInterval(() => {
+      void refreshFeed("auto");
+    }, minutes * 60 * 1000) as unknown as number;
+    return () => { if (intervalRef.current) window.clearInterval(intervalRef.current); };
+  }, [autoRefreshMin, feedUrl]);
+
+  async function refreshFeed(mode: "auto" | "manual" = "manual") {
+    try {
+      if (!feedUrl) {
+        if (mode === "manual") {
+          toast({ title: "Using sample data", description: "Set a feed URL in Settings to go live." });
+        }
+        // keep sample
+        return;
+      }
+      const resp = await fetch(feedUrl, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`Feed error ${resp.status}`);
+      const data = await resp.json();
+      const normalized: Item[] = (data.items || data || []).map((it: any, idx: number) => normalizeItem(it, idx));
+      setItems(normalized);
+      localStorage.setItem(LS_FEED, JSON.stringify(normalized));
+      if (mode === "manual") toast({ title: "Feed updated", description: `${normalized.length} items loaded` });
+    } catch (err: any) {
+      toast({ title: "Could not update", description: String(err?.message || err) });
+    }
+  }
+
+  function normalizeItem(it: any, idx: number): Item {
+    const id = it.id || `${it.brand || "item"}-${it.model || idx}`.toLowerCase().replace(/\s+/g, "-");
+    const drop = it.dropDateTime || it.drop_date || it.date || null;
+    const status = it.status || inferStatus(it);
+    const releaseType = it.releaseType || it.release_type || inferType(status);
+    const tzv = it.timezone || it.tz || tz;
+    const heatInputs: HeatInputs | undefined = it.heatInputs || {
+      socialMentions: it.socialMentions,
+      editorialMentions: it.editorialMentions,
+      sellThroughSpeed: it.sellThroughSpeed,
+      scarcity: it.scarcity
+    };
+    const heatScore = typeof it.heatScore === "number" ? it.heatScore : computeHeatScore(heatInputs, status, releaseType);
+    const whereToBuy: LinkRef[] | undefined = normalizeLinks(it.whereToBuy || it.buy || it.stores);
+    const primarySources: LinkRef[] | undefined = normalizeLinks(it.primarySources || it.sources || it.source);
+    const pressLinks: LinkRef[] | undefined = normalizeLinks(it.pressLinks || it.press);
+    const socialLinks: LinkRef[] | undefined = normalizeLinks(it.socialLinks || it.social);
+
+    return {
+      id,
+      brand: it.brand || "Unknown",
+      model: it.model || it.name || "",
+      collabPartners: it.collabPartners || it.collab || undefined,
+      releaseType,
+      status,
+      dropDateTime: drop ? new Date(drop).toISOString() : undefined,
+      timezone: tzv,
+      priceUSD: it.priceUSD ?? it.usd ?? undefined,
+      priceEUR: it.priceEUR ?? it.eur ?? undefined,
+      regions: it.regions || it.region ? [it.region] : it.regions,
+      quantity: it.quantity || it.le || it.production_notes || undefined,
+      whereToBuy,
+      primarySources,
+      pressLinks,
+      socialLinks,
+      whyItMoved: it.whyItMoved || it.context || it.notes || "",
+      heatInputs,
+      heatScore,
+      images: it.images || it.image ? [it.image] : it.images,
+      createdAt: it.createdAt || it.created_at || undefined,
+      updatedAt: it.updatedAt || it.updated_at || undefined,
+    };
+  }
+
+  function normalizeLinks(v: any): LinkRef[] | undefined {
+    if (!v) return undefined;
+    if (Array.isArray(v)) {
+      return v.map((x) => {
+        if (typeof x === "string") return { label: hostLabel(x), url: x };
+        return { label: x.label || hostLabel(x.url), url: x.url };
+      });
+    }
+    if (typeof v === "string") return [{ label: hostLabel(v), url: v }];
+    if (typeof v === "object" && v.url) return [{ label: v.label || hostLabel(v.url), url: v.url }];
+    return undefined;
+  }
+
+  function hostLabel(url: string) {
+    try { return new URL(url).hostname.replace("www.", ""); } catch { return "link"; }
+  }
+
+  function inferStatus(it: any): Item["status"] {
+    const s = String(it.status || "").toLowerCase();
+    if (s) return s as Item["status"];
+    if (it.sold_out || it.soldout) return "soldout";
+    if (it.restock) return "restock";
+    if (it.preorder) return "preorder";
+    if (it.rumor) return "rumor";
+    return "available";
+  }
+
+  function inferType(status: string): Item["releaseType"] {
+    if (status === "restock") return "restock";
+    if (status === "preorder") return "preorder";
+    if (status === "rumor") return "rumor";
+    return "drop";
+  }
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items.filter((it) => {
+      if (brandFilter !== "all" && it.brand !== brandFilter) return false;
+      if (statusFilter !== "all" && it.status !== statusFilter) return false;
+      if (typeFilter !== "all" && it.releaseType !== typeFilter) return false;
+      const heat = typeof it.heatScore === "number" ? it.heatScore : computeHeatScore(it.heatInputs, it.status, it.releaseType);
+      if (heat < heatRange[0] || heat > heatRange[1]) return false;
+      const px = Math.max(it.priceUSD || 0, it.priceEUR || 0);
+      if (px > priceMax) return false;
+      if (showOnlyTriggered) {
+        // Trigger logic: drop within 48h, sold out fast, restock, credible rumor
+        const soon = it.dropDateTime ? dayjs(it.dropDateTime).isBefore(dayjs().add(48, "hour")) : false;
+        const trig = soon || it.status === "soldout" || it.status === "restock" || it.releaseType === "rumor";
+        if (!trig) return false;
+      }
+      if (!q) return true;
+      const hay = [it.brand, it.model, it.quantity, it.whyItMoved, ...(it.collabPartners || [])].join(" ").toLowerCase();
+      return hay.includes(q);
+    }).sort((a, b) => {
+      if (sortKey === "newest") {
+        const ad = a.dropDateTime ? +new Date(a.dropDateTime) : 0;
+        const bd = b.dropDateTime ? +new Date(b.dropDateTime) : 0;
+        return bd - ad;
+      }
+      if (sortKey === "heat") {
+        const ah = a.heatScore ?? computeHeatScore(a.heatInputs, a.status, a.releaseType);
+        const bh = b.heatScore ?? computeHeatScore(b.heatInputs, b.status, b.releaseType);
+        return bh - ah;
+      }
+      if (sortKey === "price") {
+        const ap = Math.max(a.priceUSD || 0, a.priceEUR || 0);
+        const bp = Math.max(b.priceUSD || 0, b.priceEUR || 0);
+        return bp - ap;
+      }
+      return 0;
+    });
+  }, [items, query, brandFilter, statusFilter, typeFilter, heatRange, priceMax, showOnlyTriggered, sortKey]);
+
+  const brandsInFeed = useMemo(() => {
+    const set = new Set<string>();
+    items.forEach((it) => set.add(it.brand));
+    return ["all", ...Array.from(set).sort()];
+  }, [items]);
+
+  function exportCSV() {
+    const headers = [
+      "id","brand","model","releaseType","status","dropDateTime","timezone","priceUSD","priceEUR","regions","quantity","whyItMoved","heatScore","whereToBuy","primarySources","pressLinks","socialLinks"
+    ];
+    const rows = filtered.map((it) => [
+      it.id,
+      it.brand,
+      it.model,
+      it.releaseType,
+      it.status,
+      it.dropDateTime || "",
+      it.timezone || "",
+      it.priceUSD ?? "",
+      it.priceEUR ?? "",
+      (it.regions || []).join(";"),
+      it.quantity || "",
+      (it.whyItMoved || "").replace(/\n/g, " "),
+      it.heatScore ?? computeHeatScore(it.heatInputs, it.status, it.releaseType),
+      JSON.stringify(it.whereToBuy || []),
+      JSON.stringify(it.primarySources || []),
+      JSON.stringify(it.pressLinks || []),
+      JSON.stringify(it.socialLinks || []),
+    ]);
+    const csv = [headers.join(","), ...rows.map((r) => r.map((x) => `"${String(x).replace(/"/g, '""')}"`).join(","))].join("\n");
+    downloadFile(`watch-drop-summary-${dayjs().format("YYYYMMDD-HHmm")}.csv`, csv);
+  }
+
+  function printSummary() {
+    window.print();
+  }
+
+  const nowLocal = dayjs().tz(tz).format("YYYY MMM DD HH:mm z");
+
+  return (
+    <TooltipProvider>
+      <div className="min-h-screen w-full bg-gradient-to-b from-slate-50 to-slate-100 text-slate-900">
+        <Toaster />
+        <header className="sticky top-0 z-30 backdrop-blur bg-white/75 border-b border-slate-200">
+          <div className="max-w-7xl mx-auto px-4 py-3 flex items-center gap-3">
+            <Zap className="h-6 w-6" />
+            <h1 className="text-xl font-semibold tracking-tight">Watch Drop Radar</h1>
+            <Badge variant="secondary" className="ml-2">Live</Badge>
+            <div className="ml-auto flex items-center gap-2">
+              <div className="relative w-64">
+                <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search brand, model, notes" className="pl-9" />
+                <Search className="absolute left-2 top-2.5 h-4 w-4 text-slate-500" />
+              </div>
+              <Sheet open={openFilters} onOpenChange={setOpenFilters}>
+                <SheetTrigger asChild>
+                  <Button variant="outline" size="sm" className="hidden md:inline-flex"><Filter className="h-4 w-4 mr-1" /> Filters</Button>
+                </SheetTrigger>
+                <SheetContent side="right" className="w-[360px] sm:w-[420px]">
+                  <SheetHeader>
+                    <SheetTitle>Filters</SheetTitle>
+                  </SheetHeader>
+                  <div className="mt-4 space-y-5">
+                    <div>
+                      <Label className="mb-1 block">Brand</Label>
+                      <Select value={brandFilter} onValueChange={setBrandFilter}>
+                        <SelectTrigger><SelectValue placeholder="Brand" /></SelectTrigger>
+                        <SelectContent>
+                          {brandsInFeed.map((b) => (
+                            <SelectItem key={b} value={b}>{b}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div>
+                      <Label className="mb-1 block">Status</Label>
+                      <Select value={statusFilter} onValueChange={setStatusFilter}>
+                        <SelectTrigger><SelectValue placeholder="Status" /></SelectTrigger>
+                        <SelectContent>
+                          {(["all","available","preorder","soldout","restock","rumor"] as const).map((s) => (
+                            <SelectItem key={s} value={s}>{s}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div>
+                      <Label className="mb-1 block">Release type</Label>
+                      <Select value={typeFilter} onValueChange={setTypeFilter}>
+                        <SelectTrigger><SelectValue placeholder="Type" /></SelectTrigger>
+                        <SelectContent>
+                          {(["all","drop","preorder","restock","rumor"] as const).map((t) => (
+                            <SelectItem key={t} value={t}>{t}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div>
+                      <Label className="mb-1 block">Heat range</Label>
+                      <div className="px-1">
+                        <Slider value={heatRange} onValueChange={setHeatRange} min={0} max={100} step={1} />
+                        <div className="text-sm text-slate-600 mt-1">{heatRange[0]} to {heatRange[1]}</div>
+                      </div>
+                    </div>
+                    <div>
+                      <Label className="mb-1 block">Price ceiling</Label>
+                      <div className="px-1">
+                        <Slider value={[priceMax]} onValueChange={(v) => setPriceMax(v[0])} min={100} max={200000} step={50} />
+                        <div className="text-sm text-slate-600 mt-1">Up to {prettifyPrice(priceMax, "USD")}</div>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Switch checked={showOnlyTriggered} onCheckedChange={setShowOnlyTriggered} id="trig" />
+                        <Label htmlFor="trig">Show only trigger cases</Label>
+                      </div>
+                    </div>
+                  </div>
+                </SheetContent>
+              </Sheet>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="sm"><ChevronDown className="h-4 w-4 mr-1" /> Sort</Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent>
+                  <DropdownMenuItem onClick={() => setSortKey("newest")}>Newest</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setSortKey("heat")}>Heat</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setSortKey("price")}>Price</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              <Button variant="outline" size="sm" onClick={() => refreshFeed("manual")}><RefreshCw className="h-4 w-4 mr-1" /> Refresh</Button>
+
+              <Sheet open={openSettings} onOpenChange={setOpenSettings}>
+                <SheetTrigger asChild>
+                  <Button size="sm"><Settings className="h-4 w-4 mr-1" /> Settings</Button>
+                </SheetTrigger>
+                <SheetContent side="right" className="w-[380px] sm:w-[420px]">
+                  <SheetHeader>
+                    <SheetTitle>Settings</SheetTitle>
+                  </SheetHeader>
+                  <div className="mt-4 space-y-5">
+                    <div>
+                      <Label htmlFor="feedUrl" className="mb-1 block">Feed URL</Label>
+                      <Input id="feedUrl" value={feedUrl} onChange={(e) => setFeedUrl(e.target.value)} placeholder="https://example.com/watch-feed.json" />
+                      <p className="text-xs text-slate-500 mt-1">JSON schema documented in code header. The app reads either an array or an object with an items array.</p>
+                    </div>
+                    <div>
+                      <Label className="mb-1 block">Timezone</Label>
+                      <Input value={tz} onChange={(e) => setTz(e.target.value)} />
+                      <p className="text-xs text-slate-500 mt-1">IANA timezone like Europe/Amsterdam</p>
+                    </div>
+                    <div>
+                      <Label className="mb-1 block">Auto refresh in minutes</Label>
+                      <Input type="number" min={1} max={120} value={autoRefreshMin} onChange={(e) => setAutoRefreshMin(parseInt(e.target.value || "15", 10))} />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Switch checked={showImages} onCheckedChange={setShowImages} id="showimg" />
+                      <Label htmlFor="showimg">Show images</Label>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="outline" onClick={() => { setItems(SAMPLE); localStorage.setItem(LS_FEED, JSON.stringify(SAMPLE)); toast({ title: "Sample loaded", description: "Three sample items are now visible" }); }}>Load sample data</Button>
+                      <Button variant="outline" onClick={() => { localStorage.removeItem(LS_FEED); toast({ title: "Cache cleared", description: "Feed cache removed" }); }}>Clear cache</Button>
+                    </div>
+                    <hr className="border-slate-200" />
+                    <div className="text-xs text-slate-500 space-y-1">
+                      <p>Tip: host a JSON at GitHub Gist or Google Apps Script that your crawler updates every fifteen minutes.</p>
+                      <p>Each item should include direct buy links and primary sources for quick verification.</p>
+                    </div>
+                  </div>
+                </SheetContent>
+              </Sheet>
+            </div>
+          </div>
+        </header>
+
+        <main className="max-w-7xl mx-auto px-4 py-4">
+          <div className="flex items-center justify-between mb-3">
+            <div className="text-sm text-slate-600">Local time: {nowLocal}</div>
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={exportCSV}><Download className="h-4 w-4 mr-1" /> Export CSV</Button>
+              <Button variant="outline" size="sm" onClick={printSummary}><Printer className="h-4 w-4 mr-1" /> Print</Button>
+            </div>
+          </div>
+
+          <Tabs defaultValue="feed">
+            <TabsList className="grid grid-cols-3 w-full sm:w-auto">
+              <TabsTrigger value="feed">Feed</TabsTrigger>
+              <TabsTrigger value="summary">Daily summary</TabsTrigger>
+              <TabsTrigger value="about">About</TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="feed" className="mt-4">
+              {filtered.length === 0 ? (
+                <Card className="border-dashed">
+                  <CardContent className="py-10 text-center text-slate-600">No items match your filters</CardContent>
+                </Card>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {filtered.map((it) => (
+                    <ItemCard key={it.id} item={it} showImages={showImages} tz={tz} />
+                  ))}
+                </div>
+              )}
+            </TabsContent>
+
+            <TabsContent value="summary" className="mt-4">
+              <DailySummary items={filtered} tz={tz} />
+            </TabsContent>
+
+            <TabsContent value="about" className="mt-4">
+              <Card>
+                <CardHeader>
+                  <CardTitle>How this works</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-3 text-sm text-slate-700">
+                  <p>Paste your feed URL in Settings. The app will refresh on the interval you choose. Use Filters to narrow down to the hottest or most relevant items.</p>
+                  <p>Trigger cases include drops within forty eight hours, fast sell outs, notable restocks of popular collabs, and credible high heat rumors pending official confirmation.</p>
+                  <p>The heat meter blends social and editorial mentions, sell through velocity, and scarcity. If your feed does not supply heat inputs, the app estimates a score based on status and type.</p>
+                  <p>Export CSV to archive your daily snapshot or share with collaborators.</p>
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
+        </main>
+      </div>
+    </TooltipProvider>
+  );
+}
+
+// --------------- Item Card ---------------
+function ItemCard({ item, showImages, tz }: { item: Item; showImages: boolean; tz: string }) {
+  const heat = item.heatScore ?? computeHeatScore(item.heatInputs, item.status, item.releaseType);
+  const heatSeries = useMemo(() => {
+    const base = heat;
+    const arr = new Array(14).fill(0).map((_, i) => ({ x: i, y: clamp(Math.round(base + (Math.sin(i / 2) * 8) + (Math.random() * 6 - 3)), 0, 100) }));
+    return arr;
+  }, [heat]);
+
+  return (
+    <Card className="overflow-hidden hover:shadow-lg transition-shadow">
+      {showImages && item.images?.[0] && (
+        <div className="aspect-[4/3] bg-slate-100 overflow-hidden">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={item.images[0]} alt={`${item.brand} ${item.model}`} className="w-full h-full object-cover" />
+        </div>
+      )}
+      <CardHeader className="pb-2">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <CardTitle className="text-base leading-tight">{item.brand} {item.model}</CardTitle>
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <span className={`px-2 py-0.5 rounded-full text-xs text-white ${statusColor(item.status)}`}>{item.status}</span>
+              <Badge variant="secondary" className="text-xs capitalize">{item.releaseType}</Badge>
+              {item.quantity && <Badge className="text-xs" variant="outline">{item.quantity}</Badge>}
+            </div>
+          </div>
+          <div className={`px-2.5 py-1 rounded-xl text-xs font-semibold text-white ${heatBadgeColor(heat)} flex items-center gap-1`}>
+            <Flame className="h-3.5 w-3.5" /> {heat}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="text-sm text-slate-700 space-y-2">
+        <div className="flex items-center gap-3 flex-wrap">
+          {item.dropDateTime && (
+            <div className="flex items-center gap-1"><Calendar className="h-4 w-4" /><span>{fmtDate(item.dropDateTime, item.timezone || tz)}</span></div>
+          )}
+          {item.priceUSD != null && (
+            <div className="flex items-center gap-1"><DollarSign className="h-4 w-4" /><span>{prettifyPrice(item.priceUSD, "USD")}</span></div>
+          )}
+          {item.priceEUR != null && (
+            <div className="flex items-center gap-1"><Euro className="h-4 w-4" /><span>{prettifyPrice(item.priceEUR, "EUR")}</span></div>
+          )}
+        </div>
+        {item.whyItMoved && <p className="leading-relaxed">{item.whyItMoved}</p>}
+        <div className="grid grid-cols-1 gap-2">
+          {item.whereToBuy && item.whereToBuy.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-500">Where to buy</span>
+              {item.whereToBuy.map((l, i) => (
+                <a key={i} href={l.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border hover:bg-slate-50">
+                  <ExternalLink className="h-3.5 w-3.5" /> {l.label}
+                </a>
+              ))}
+            </div>
+          )}
+          {item.primarySources && item.primarySources.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-500">Primary sources</span>
+              {item.primarySources.map((l, i) => (
+                <a key={i} href={l.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border hover:bg-slate-50">
+                  <LinkIcon className="h-3.5 w-3.5" /> {l.label}
+                </a>
+              ))}
+            </div>
+          )}
+          {(item.pressLinks?.length || 0) + (item.socialLinks?.length || 0) > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-500">Coverage</span>
+              {(item.pressLinks || []).concat(item.socialLinks || []).map((l, i) => (
+                <a key={i} href={l.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border hover:bg-slate-50">
+                  <Share2 className="h-3.5 w-3.5" /> {l.label}
+                </a>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="mt-2">
+          <div className="text-xs text-slate-500 mb-1">Heat trend</div>
+          <div className="h-14">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={heatSeries} margin={{ top: 6, right: 6, bottom: 0, left: 6 }}>
+                <Line type="monotone" dataKey="y" dot={false} strokeWidth={2} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+// --------------- Daily Summary ---------------
+function DailySummary({ items, tz }: { items: Item[]; tz: string }) {
+  const today = dayjs().tz(tz).format("YYYY-MM-DD");
+  const groups: Record<string, Item[]> = {};
+  items.forEach((it) => {
+    const key = it.dropDateTime ? dayjs(it.dropDateTime).tz(it.timezone || tz).format("YYYY-MM-DD") : "no-date";
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(it);
+  });
+  const dates = Object.keys(groups).sort((a, b) => b.localeCompare(a));
+  return (
+    <div className="space-y-6">
+      {dates.map((d) => (
+        <Card key={d}>
+          <CardHeader>
+            <CardTitle>{d === today ? "Today" : d}</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {groups[d].sort((a, b) => {
+              const ah = a.heatScore ?? computeHeatScore(a.heatInputs, a.status, a.releaseType);
+              const bh = b.heatScore ?? computeHeatScore(b.heatInputs, b.status, b.releaseType);
+              return bh - ah;
+            }).map((it) => (
+              <div key={it.id} className="grid grid-cols-12 gap-3 items-center">
+                <div className="col-span-12 md:col-span-3 font-medium">{it.brand} {it.model}</div>
+                <div className="col-span-6 md:col-span-2 text-sm">{it.dropDateTime ? fmtDate(it.dropDateTime, it.timezone || tz) : "TBA"}</div>
+                <div className="col-span-6 md:col-span-2 text-sm">{prettifyPrice(it.priceUSD, "USD")} {it.priceEUR ? `· ${prettifyPrice(it.priceEUR, "EUR")}` : ""}</div>
+                <div className="col-span-6 md:col-span-2 text-sm"><span className={`px-2 py-0.5 rounded-full text-white text-xs ${statusColor(it.status)}`}>{it.status}</span> <span className="ml-2 text-xs capitalize">{it.releaseType}</span></div>
+                <div className="col-span-6 md:col-span-1 text-sm">Heat {it.heatScore ?? computeHeatScore(it.heatInputs, it.status, it.releaseType)}</div>
+                <div className="col-span-12 md:col-span-2 flex flex-wrap gap-2">
+                  {(it.whereToBuy || []).slice(0, 2).map((l, idx) => (
+                    <a key={idx} href={l.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border hover:bg-slate-50"><ExternalLink className="h-3.5 w-3.5" /> {l.label}</a>
+                  ))}
+                </div>
+                {it.whyItMoved && (
+                  <div className="col-span-12 text-sm text-slate-700">{it.whyItMoved}</div>
+                )}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      ))}
+    </div>
+  );
+}
